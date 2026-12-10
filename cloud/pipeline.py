@@ -5,7 +5,7 @@ The request is .github/triggers/pipeline.json:
   stage    "teach": the teacher writes facts, training conversations and eval questions
            "train": fine-tune one base model, score it and build its browser files
   action   "start": upload the code and data, start the Kaggle run, wait for it, collect the results
-           "collect": only wait and collect (use when the workflow's own time limit ended the wait)
+           "collect": only wait and collect (the workflow starts one itself when its own time limit ends the wait)
   name     train only: a short name for this candidate, e.g. "360m"
   base     train only: the Hugging Face id of the base model (any ChatML model)
   teacher  the teacher model's Hugging Face id (optional)
@@ -183,7 +183,12 @@ def main():
         time.sleep(60)
         state = wait(user)
         if state == "running":
-            sys.exit(f"{slug} is still running on Kaggle. Start this workflow again with \"action\": \"collect\" to pick up the results.")
+            # Not a failure: the Kaggle run outlives one GitHub job. The workflow sees this file and starts a
+            # "collect" run that keeps waiting; by hand, start the workflow again with "action": "collect".
+            BUILD.mkdir(exist_ok=True)
+            (BUILD / "still_running").write_text(slug)
+            print(f"::notice title=Still running on Kaggle::{slug} is still running on Kaggle; a collect run will pick up the results.", flush=True)
+            return
         if collect(user) != "stale":
             break
         if not started:
