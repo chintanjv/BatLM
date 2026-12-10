@@ -7,8 +7,18 @@ on:
     branches: [v3]
     paths: [".github/triggers/pipeline.json"]
   workflow_dispatch:
+    inputs:
+      request:
+        description: "JSON to use in place of .github/triggers/pipeline.json (set by the automatic collect hand-off)"
+        required: false
+        default: ""
+      hops:
+        description: "How many collect hand-offs came before this run"
+        required: false
+        default: "0"
 permissions:
   contents: write
+  actions: write  # to start the follow-up collect run when Kaggle outlives this job
 env:
   KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
   KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
@@ -21,7 +31,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check the secrets
+        env:
+          REQUEST: ${{ inputs.request }}
         run: |
+          if [ -n "$REQUEST" ]; then
+            printf '%s' "$REQUEST" | python3 -c "import json,sys; json.load(sys.stdin)" || { echo "::error::The request input is not valid JSON"; exit 1; }
+            printf '%s' "$REQUEST" > .github/triggers/pipeline.json
+          fi
           [ -n "$HF_TOKEN" ] || { echo "::error::The HF_TOKEN secret is missing"; exit 1; }
           [ -n "$KAGGLE_API_TOKEN" ] || [ -n "$KAGGLE_KEY" ] || { echo "::error::The KAGGLE_API_TOKEN secret is missing"; exit 1; }
           echo "STAGE=$(python3 -c "import json; print(json.load(open('.github/triggers/pipeline.json'))['stage'])")" >> "$GITHUB_ENV"
@@ -52,6 +68,20 @@ jobs:
         run: pip show kaggle | head -n 2 && kaggle --version
       - name: Run the stage on Kaggle
         run: python -u cloud/pipeline.py
+      - name: Hand off to a collect run (Kaggle outlived this job)
+        if: hashFiles('build/still_running') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOPS: ${{ inputs.hops || '0' }}
+        run: |
+          # Kaggle stops a run after 12 hours; 3 hand-offs of ~4.6 hours each cover that.
+          if [ "$HOPS" -ge 3 ]; then
+            echo "::error title=Kaggle run never finished::$(cat build/still_running) was still running after $HOPS collect hand-offs. Check it on Kaggle, then start this workflow with \"action\": \"collect\"."
+            exit 1
+          fi
+          request=$(python3 -c "import json; r = json.load(open('.github/triggers/pipeline.json')); r['action'] = 'collect'; print(json.dumps(r))")
+          gh workflow run pipeline.yml --ref "$GITHUB_REF_NAME" -f request="$request" -f hops="$((HOPS + 1))"
+          echo "Started a collect run for $(cat build/still_running) (hand-off $((HOPS + 1)) of 3)." | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Rebuild the browser search index
         if: always() && env.STAGE == 'teach' && hashFiles('build/collected') != ''
         run: python -m batlm.export_web --skip-model
